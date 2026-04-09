@@ -68,6 +68,7 @@ from flash_attn.cute.block_sparsity import (
     normalize_block_sparse_config,
     normalize_block_sparse_config_bwd,
 )
+from flash_attn.cute.sparse_kv_mask import cute_sparse_kv_topk_mask
 
 def _parse_arch_str(arch_str):
     """Parse arch string (e.g. 'sm_80', 'sm_90a', '80', '100') to int (e.g. 80, 90, 100)."""
@@ -328,6 +329,7 @@ def _flash_attn_fwd(
     q_descale: Optional[torch.Tensor] = None,
     k_descale: Optional[torch.Tensor] = None,
     v_descale: Optional[torch.Tensor] = None,
+    sparse_kv_topk_indices: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Forward pass for FlashAttention.
 
@@ -341,6 +343,10 @@ def _flash_attn_fwd(
         out: Optional pre-allocated output tensor. If None, will be allocated internally.
         lse: Optional pre-allocated log-sum-exp tensor. If None, will be allocated when needed.
         aux_tensors: Some score_mods will want to read from global aux_tensors. This is how we thread them through to the inner kernel.
+        sparse_kv_topk_indices: Optional int32 tensor of shape ``(batch, seqlen_q, 2048)`` (SM100 only). Each row lists
+            sorted key positions that the query may attend to, padded with ``-1``. Sets ``mask_mod`` internally; incompatible
+            with ``causal``, ``mask_mod``, ``aux_tensors``, varlen, or block-sparse. Scores outside the set are masked to
+            ``-inf``; K/V are still loaded along the full ``seqlen_k`` loop (no gather tiling yet).
     """
     q, k, v = [maybe_contiguous(t) for t in (q, k, v)]
     q_descale, k_descale, v_descale = [maybe_contiguous(t) for t in (q_descale, k_descale, v_descale)]
@@ -421,10 +427,36 @@ def _flash_attn_fwd(
                 seqused_k,
                 page_table,
                 learnable_sink,
+                sparse_kv_topk_indices,
             )
         ), "inputs must be on CUDA device"
     arch = _get_device_arch() if _arch is None else _arch
     assert arch // 10 in [8, 9, 10, 11, 12], "Unsupported compute capability. Supported: 8.x, 9.x, 10.x, 11.x, 12.x"
+
+    if sparse_kv_topk_indices is not None:
+        assert arch // 10 == 10, "sparse_kv_topk_indices is only supported on SM100 (10.x)"
+        assert mask_mod is None, "sparse_kv_topk_indices cannot be combined with mask_mod"
+        assert aux_tensors is None, (
+            "sparse_kv_topk_indices cannot be combined with aux_tensors; use sparse indices only"
+        )
+        assert block_sparse_tensors is None, (
+            "sparse_kv_topk_indices cannot be combined with block_sparse_tensors"
+        )
+        assert cu_seqlens_q is None and cu_seqlens_k is None, (
+            "sparse_kv_topk_indices is not supported for varlen sequences"
+        )
+        assert seqused_q is None and seqused_k is None
+        assert page_table is None
+        assert not causal, "sparse_kv_topk_indices is incompatible with causal=True"
+        sparse_kv_topk_indices = maybe_contiguous(sparse_kv_topk_indices)
+        assert sparse_kv_topk_indices.dtype == torch.int32, "sparse_kv_topk_indices must be int32"
+        topk = 2048  # must match SPARSE_KV_TOPK_MAX in sparse_kv_mask.py (binary search unroll)
+        assert sparse_kv_topk_indices.shape == (batch_size, seqlen_q, topk), (
+            f"sparse_kv_topk_indices must have shape (batch, seqlen_q, {topk}), got {tuple(sparse_kv_topk_indices.shape)}"
+        )
+        assert sparse_kv_topk_indices.stride(-1) == 1, "sparse_kv_topk_indices must be contiguous in the last dimension"
+        mask_mod = cute_sparse_kv_topk_mask
+        aux_tensors = [sparse_kv_topk_indices]
     assert num_head % num_head_kv == 0, "num_head must be divisible by num_head_kv"
     alignment = 16 // q.element_size()
     if arch // 10 not in [8, 12]:
@@ -559,6 +591,7 @@ def _flash_attn_fwd(
         and cu_seqlens_q is None
         and seqused_q is None
         and not use_block_sparsity
+        and sparse_kv_topk_indices is None
         and page_size in [None, 128]
         and int(math.ceil(head_dim / 16) * 16) in [128, 192]
         and int(math.ceil(head_dim_v / 16) * 16) == 128
@@ -662,6 +695,7 @@ def _flash_attn_fwd(
         intra_wg_overlap,
         requested_use_clc_scheduler,
         fa_logging.get_fa_log_level(),
+        sparse_kv_topk_indices is not None,
     )
     if compile_key not in _flash_attn_fwd.compile_cache:
         (

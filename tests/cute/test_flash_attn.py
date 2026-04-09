@@ -19,6 +19,7 @@ except ImportError:
 
 from flash_attn.cute.testing import (
     attention_ref,
+    attention_ref_sparse_kv_topk,
     generate_qkv,
     generate_random_padding_mask,
     pad_input,
@@ -1749,6 +1750,75 @@ def test_flash_attn_fp8_deepseek_mla_shape_sm100(causal):
     assert cos_mean >= 0.99, (
         f"mean cosine similarity along dim=-1 vs bf16 ref too low: mean={cos_mean} "
         f"(min={cos.amin().item()}, need mean >= 0.99)"
+    )
+
+
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_flash_attn_fp8_deepseek_mla_sparse_shape_sm100():
+    """FP8 forward + sparse top-k KV mask: indices (batch, seqlen_q, 2048), -1 padding, SM100 only."""
+    if not IS_SM100:
+        pytest.skip("sparse_kv_topk_indices FP8 path is only supported on SM100")
+    device = "cuda"
+    d, dv = 192, 128
+    batch_size, seqlen_q, seqlen_k = 2, 256, 512
+    nheads = nheads_kv = 8
+    topk = 2048
+    dtype = torch.float8_e4m3fn
+    dtype_ref = torch.bfloat16
+
+    torch.random.manual_seed(42)
+    q_ref = torch.randn(batch_size, seqlen_q, nheads, d, device=device, dtype=dtype_ref)
+    k_ref = torch.randn(batch_size, seqlen_k, nheads_kv, d, device=device, dtype=dtype_ref)
+    v_ref = torch.randn(batch_size, seqlen_k, nheads_kv, dv, device=device, dtype=dtype_ref)
+
+    q_descale = torch.rand(batch_size, nheads_kv, device=device, dtype=torch.float32) * 2
+    k_descale = torch.rand(batch_size, nheads_kv, device=device, dtype=torch.float32) * 2
+    v_descale = torch.rand(batch_size, nheads_kv, device=device, dtype=torch.float32) * 2
+
+    q = q_ref.to(dtype)
+    k = k_ref.to(dtype)
+    v = v_ref.to(dtype)
+
+    # Sorted key indices per (batch, q); pad with -1. Fixed count for deterministic fake-tensor compile.
+    n_valid = min(256, seqlen_k)
+    sparse_idx = torch.full(
+        (batch_size, seqlen_q, topk), -1, dtype=torch.int32, device=device
+    )
+    for b in range(batch_size):
+        for t in range(seqlen_q):
+            perm = torch.randperm(seqlen_k, device=device)[:n_valid]
+            perm = torch.sort(perm).values.to(torch.int32)
+            sparse_idx[b, t, :n_valid] = perm
+
+    out_ref = attention_ref_sparse_kv_topk(
+        q_ref,
+        k_ref,
+        v_ref,
+        sparse_idx,
+        q_descale=q_descale,
+        k_descale=k_descale,
+        v_descale=v_descale,
+        softmax_scale=d**-0.5,
+    )
+    softmax_scale = d**-0.5
+    out, _ = _flash_attn_fwd(
+        q,
+        k,
+        v,
+        softmax_scale=softmax_scale,
+        causal=False,
+        q_descale=q_descale,
+        k_descale=k_descale,
+        v_descale=v_descale,
+        sparse_kv_topk_indices=sparse_idx,
+    )
+    if is_fake_mode():
+        return
+    cos = F.cosine_similarity(out.float(), out_ref.float(), dim=-1, eps=1e-12)
+    cos_mean = cos.mean().item()
+    assert cos_mean >= 0.99, (
+        f"sparse top-k FP8 vs ref: mean cosine along dim=-1 too low: mean={cos_mean} "
+        f"(min={cos.amin().item()})"
     )
 
 
