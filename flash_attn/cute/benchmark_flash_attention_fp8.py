@@ -3,6 +3,9 @@
 # Run (recommended):
 #   python -m flash_attn.cute.benchmark_flash_attention_fp8
 #
+# DeepSeek MLA (Q/K head 192, V head 128); cuDNN compare is skipped when QK and V dims differ:
+#   python -m flash_attn.cute.benchmark_flash_attention_fp8 --headdims 192 --headdim-v 128 --dim 2048
+#
 # Notes:
 # - This is intended to be used while bringing up FP8 support for SM100.
 # - FP8 correctness depends on descales + max-offset scaling being implemented in the SM100 kernel.
@@ -48,31 +51,39 @@ def _parse_int_list(csv: str) -> list[int]:
     return out
 
 
-def attention_pytorch(qkv: torch.Tensor, causal: bool) -> torch.Tensor:
+def attention_pytorch(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    causal: bool,
+) -> torch.Tensor:
     """
-    qkv: (batch, seqlen, 3, nheads, headdim)
-    out: (batch, seqlen, nheads, headdim)
+    q, k: (batch, seqlen, nheads, d_qk); v: (batch, seqlen, nheads, d_v).
+    out: (batch, seqlen, nheads, d_v)
     """
-    batch_size, seqlen, _, nheads, d = qkv.shape
-    q, k, v = qkv.unbind(dim=2)
-    q = rearrange(q, "b t h d -> (b h) t d")
-    k = rearrange(k, "b s h d -> (b h) d s")
-    softmax_scale = 1.0 / math.sqrt(d)
-    scores = torch.empty(batch_size * nheads, seqlen, seqlen, dtype=qkv.dtype, device=qkv.device)
+    batch_size, seqlen, nheads, d_qk = q.shape
+    d_v = v.shape[-1]
+    q_ = rearrange(q, "b t h d -> (b h) t d")
+    k_ = rearrange(k, "b s h d -> (b h) d s")
+    softmax_scale = 1.0 / math.sqrt(d_qk)
+    scores = torch.empty(
+        batch_size * nheads, seqlen, seqlen, dtype=q.dtype, device=q.device
+    )
     scores = rearrange(
-        torch.baddbmm(scores, q, k, beta=0, alpha=softmax_scale), "(b h) t s -> b h t s", h=nheads
+        torch.baddbmm(scores, q_, k_, beta=0, alpha=softmax_scale), "(b h) t s -> b h t s", h=nheads
     )
     if causal:
         causal_mask = torch.triu(torch.full((seqlen, seqlen), -10000.0, device=scores.device), 1)
         scores = scores + causal_mask.to(dtype=scores.dtype)
     attention = torch.softmax(scores, dim=-1)
     output = torch.einsum("bhts,bshd->bthd", attention, v)
-    return output.to(dtype=qkv.dtype)
+    return output.to(dtype=q.dtype)
 
 
-def flops(batch: int, seqlen: int, headdim: int, nheads: int, causal: bool) -> int:
-    # Matches the hopper benchmark’s convention.
-    return 4 * batch * seqlen**2 * nheads * headdim // (2 if causal else 1)
+def flops(batch: int, seqlen: int, d_qk: int, d_v: int, nheads: int, causal: bool) -> int:
+    # Matches the hopper benchmark’s convention when d_qk == d_v (effective dim = average).
+    headdim_eff = (d_qk + d_v) // 2
+    return 4 * batch * seqlen**2 * nheads * headdim_eff // (2 if causal else 1)
 
 
 def efficiency(flop: int, seconds: float) -> float:
@@ -230,6 +241,12 @@ def main(argv: Iterable[str] | None = None) -> int:
     parser.add_argument("--repeats", type=int, default=30)
     parser.add_argument("--dim", type=int, default=2048)
     parser.add_argument("--headdims", default="64,128")
+    parser.add_argument(
+        "--headdim-v",
+        type=int,
+        default=None,
+        help="V head dimension (default: same as each Q/K head dim). Use 128 with --headdims 192 for DeepSeek MLA.",
+    )
     parser.add_argument("--dtype", default="fp8_e4m3fn")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument(
@@ -264,13 +281,15 @@ def main(argv: Iterable[str] | None = None) -> int:
     headdim_vals = _parse_int_list(args.headdims)
     bs_seqlen_vals = [(32, 512), (16, 1024), (8, 2048), (4, 4096), (2, 8192), (1, 16384)]
 
-    methods = ["Pytorch", "FA4-CuTe-BF16", "FA4-CuTe-FP8"] + (
-        ["cuDNN-FP8"] if args.run_cudnn and cudnn is not None else []
-    )
+    cudnn_ok = args.run_cudnn and cudnn is not None
+    methods = ["Pytorch", "FA4-CuTe-BF16", "FA4-CuTe-FP8"] + (["cuDNN-FP8"] if cudnn_ok else [])
 
     fp8_failures = []
 
     for headdim in headdim_vals:
+        headdim_v = headdim if args.headdim_v is None else args.headdim_v
+        run_cudnn_this = cudnn_ok and headdim_v == headdim
+        methods_this = [m for m in methods if m != "cuDNN-FP8" or run_cudnn_this]
         for causal in (False, True):
             for batch, seqlen in bs_seqlen_vals:
                 torch.cuda.empty_cache()
@@ -285,17 +304,18 @@ def main(argv: Iterable[str] | None = None) -> int:
                     batch, seqlen, nheads, headdim, device=device, dtype=torch.bfloat16
                 )
                 v_bf16 = torch.randn(
-                    batch, seqlen, nheads, headdim, device=device, dtype=torch.bfloat16
+                    batch, seqlen, nheads, headdim_v, device=device, dtype=torch.bfloat16
                 )
-                qkv_bf16 = torch.stack([q_bf16, k_bf16, v_bf16], dim=2)
 
                 times = {}
                 speeds = {}
 
                 out_ref_bf16 = None
                 try:
-                    out_ref_bf16 = attention_pytorch(qkv_bf16, causal=causal)  # warmup / reference
-                    t = time_fwd(attention_pytorch, qkv_bf16, causal=causal, repeats=args.repeats)
+                    out_ref_bf16 = attention_pytorch(q_bf16, k_bf16, v_bf16, causal=causal)
+                    t = time_fwd(
+                        attention_pytorch, q_bf16, k_bf16, v_bf16, causal=causal, repeats=args.repeats
+                    )
                     times["Pytorch"] = t
                 except RuntimeError as e:
                     if "out of memory" in str(e).lower():
@@ -355,8 +375,7 @@ def main(argv: Iterable[str] | None = None) -> int:
                         v_ref_fp8 = (v_fp8.to(torch.bfloat16) * v_descale[:, None, :, None]).to(
                             torch.bfloat16
                         )
-                        qkv_ref_fp8 = torch.stack([q_ref_fp8, k_ref_fp8, v_ref_fp8], dim=2)
-                        out_ref_fp8 = attention_pytorch(qkv_ref_fp8, causal=causal)
+                        out_ref_fp8 = attention_pytorch(q_ref_fp8, k_ref_fp8, v_ref_fp8, causal=causal)
                     except RuntimeError as e:
                         if "out of memory" in str(e).lower():
                             out_ref_fp8 = None
@@ -403,17 +422,22 @@ def main(argv: Iterable[str] | None = None) -> int:
                     fp8_failures.append((causal, headdim, batch, seqlen, repr(e)))
                     times["FA4-CuTe-FP8"] = float("nan")
 
-                if args.run_cudnn and cudnn is not None:
-                    qkv_fp8 = qkv_bf16.to(fp8_dtype)
+                if run_cudnn_this:
+                    qkv_fp8 = torch.stack([q_bf16, k_bf16, v_bf16], dim=2).to(fp8_dtype)
                     runner = cudnn_sdpa_fp8_setup(qkv_fp8, seqlen, seqlen, causal=causal)
                     _ = runner()  # warmup
                     t = time_fwd(lambda: runner(), repeats=args.repeats)
                     times["cuDNN-FP8"] = t
 
-                print(f"### causal={causal}, headdim={headdim}, batch={batch}, seqlen={seqlen} ###")
-                for method in methods:
+                print(
+                    f"### causal={causal}, headdim_qk={headdim}, headdim_v={headdim_v}, "
+                    f"batch={batch}, seqlen={seqlen} ###"
+                )
+                for method in methods_this:
                     t = times.get(method, float("nan"))
-                    speeds[method] = efficiency(flops(batch, seqlen, headdim, nheads, causal), t)
+                    speeds[method] = efficiency(
+                        flops(batch, seqlen, headdim, headdim_v, nheads, causal), t
+                    )
                     if math.isnan(t):
                         print(f"{method} fwd: (skipped)")
                     else:

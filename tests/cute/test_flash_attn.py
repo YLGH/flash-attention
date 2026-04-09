@@ -8,6 +8,7 @@ import re
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 from einops import rearrange, repeat
 
@@ -26,6 +27,7 @@ from flash_attn.cute.testing import (
     is_fake_mode,
 )
 from flash_attn.cute.interface import (
+    _flash_attn_fwd,
     flash_attn_func,
     flash_attn_varlen_func,
 )
@@ -1688,6 +1690,66 @@ def test_flash_attn_paged_deepseek(seqlen_q, page_size):
     print(f"Output max diff: {(out - out_ref).abs().max().item()}")
     print(f"Output mean diff: {(out - out_ref).abs().mean().item()}")
     assert torch.equal(out, out_ref)
+
+
+@pytest.mark.parametrize("causal", [True])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_flash_attn_fp8_deepseek_mla_shape_sm100(causal):
+    """FP8 forward: DeepSeek MLA (head_dim_qk=192, head_dim_v=128). Requires SM100; forward-only."""
+    if not IS_SM100:
+        pytest.skip("FP8 FA4 CuTe is only supported on SM100")
+    device = "cuda"
+    d, dv = 192, 128
+    batch_size, seqlen_q, seqlen_k = 2, 256, 256
+    nheads = nheads_kv = 8
+    dtype = torch.float8_e4m3fn
+    dtype_ref = torch.bfloat16
+
+    torch.random.manual_seed(0)
+    q_ref = torch.randn(batch_size, seqlen_q, nheads, d, device=device, dtype=dtype_ref)
+    k_ref = torch.randn(batch_size, seqlen_k, nheads_kv, d, device=device, dtype=dtype_ref)
+    v_ref = torch.randn(batch_size, seqlen_k, nheads_kv, dv, device=device, dtype=dtype_ref)
+
+    q_descale = torch.rand(batch_size, nheads_kv, device=device, dtype=torch.float32) * 2
+    k_descale = torch.rand(batch_size, nheads_kv, device=device, dtype=torch.float32) * 2
+    v_descale = torch.rand(batch_size, nheads_kv, device=device, dtype=torch.float32) * 2
+
+    q = q_ref.to(dtype)
+    k = k_ref.to(dtype)
+    v = v_ref.to(dtype)
+
+    out_ref, _ = attention_ref(
+        q_ref,
+        k_ref,
+        v_ref,
+        None,
+        None,
+        causal=causal,
+        q_descale=q_descale,
+        k_descale=k_descale,
+        v_descale=v_descale,
+    )
+    softmax_scale = d**-0.5
+    out, _ = _flash_attn_fwd(
+        q,
+        k,
+        v,
+        softmax_scale=softmax_scale,
+        causal=causal,
+        q_descale=q_descale,
+        k_descale=k_descale,
+        v_descale=v_descale,
+    )
+    if is_fake_mode():
+        return
+    # FP8 vs BF16: per-(batch, seq, head) cosine of the dv-dim output vectors (last dim = head_dim_v).
+    # Mean is stable; amin can dip on a few noisy positions under FP8.
+    cos = F.cosine_similarity(out.float(), out_ref.float(), dim=-1, eps=1e-12)
+    cos_mean = cos.mean().item()
+    assert cos_mean >= 0.99, (
+        f"mean cosine similarity along dim=-1 vs bf16 ref too low: mean={cos_mean} "
+        f"(min={cos.amin().item()}, need mean >= 0.99)"
+    )
 
 
 @pytest.mark.parametrize("head_dim", [4, 148, 288])
