@@ -454,3 +454,57 @@ def maybe_fake_tensor_mode(fake: bool = True):
 
 def is_fake_mode() -> bool:
     return active_fake_mode() is not None
+
+
+def attention_ref_sparse_kv_topk(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    sparse_kv_topk_indices: torch.Tensor,
+    *,
+    q_descale: Optional[torch.Tensor] = None,
+    k_descale: Optional[torch.Tensor] = None,
+    v_descale: Optional[torch.Tensor] = None,
+    softmax_scale: Optional[float] = None,
+) -> torch.Tensor:
+    """Reference sparse top-k KV attention (each query row uses its own sorted index list, ``-1`` padding).
+
+    Shapes: ``q`` ``(batch, seqlen_q, nheads, d)``, ``k``/``v`` ``(batch, seqlen_k, nheads_kv, *)``,
+    ``sparse_kv_topk_indices`` ``(batch, seqlen_q, topk)`` int32.
+    """
+    dtype_og = q.dtype
+    q, k, v = q.float(), k.float(), v.float()
+    if q_descale is not None:
+        q_descale = repeat(q_descale, "b h -> b 1 (h g) 1", g=q.shape[2] // k.shape[2])
+        q = q * q_descale
+    if k_descale is not None:
+        k = k * repeat(k_descale, "b h -> b 1 h 1", h=k.shape[2])
+    if v_descale is not None:
+        v = v * repeat(v_descale, "b h -> b 1 h 1", h=v.shape[2])
+
+    b, sq, nh, d = q.shape
+    _, sk, nhkv, _ = k.shape
+    _, _, _, dv = v.shape
+    g = nh // nhkv
+    k = repeat(k, "b s h d -> b s (h g) d", g=g)
+    v = repeat(v, "b s h d -> b s (h g) d", g=g)
+
+    scale = softmax_scale if softmax_scale is not None else 1.0 / math.sqrt(d)
+    out = torch.empty(b, sq, nh, dv, device=q.device, dtype=torch.float32)
+
+    for bi in range(b):
+        for qi in range(sq):
+            for hi in range(nh):
+                ind = sparse_kv_topk_indices[bi, qi].to(torch.int64)
+                valid = ind >= 0
+                ic = ind.clamp(min=0)
+                bad = ic >= sk
+                valid = valid & (~bad)
+                k_sub = k[bi, ic, hi, :]
+                scores = (q[bi, qi, hi, :] * scale) @ k_sub.T
+                scores = scores.masked_fill(~valid, float("-inf"))
+                attn = torch.softmax(scores, dim=-1)
+                v_sub = v[bi, ic, hi, :]
+                out[bi, qi, hi, :] = attn @ v_sub
+
+    return out.to(dtype=dtype_og)

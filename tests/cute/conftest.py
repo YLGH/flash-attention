@@ -7,6 +7,10 @@ import time
 from pathlib import Path
 from getpass import getuser
 
+# CuTe kernels JIT-compile once per (key, source tree); without disk cache each pytest process
+# repays ~minutes of compile. Enable persistent cache by default (override with =0 if needed).
+os.environ.setdefault("FLASH_ATTENTION_CUTE_DSL_CACHE_ENABLED", "1")
+
 
 def _get_gpu_ids():
     visible = os.environ.get("CUDA_VISIBLE_DEVICES")
